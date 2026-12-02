@@ -37,7 +37,7 @@ Most of these do not impact the functionality of the integration.
 
 - [ ] Centralize the platform-distribution (what platform for what parameter)
 - [ ] Give every entity device class (manual map)
-- [ ] Handle internet unavailable
+- [x] Handle internet unavailable (tolerate short outages, per-request timeout, auto token renewal)
 - [ ] Disable less popular entities by default
 - [ ] Use `available` property
 - [ ] Optimize API calls: don't fetch disabled components
