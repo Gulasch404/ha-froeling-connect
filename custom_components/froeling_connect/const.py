@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 import logging
 from typing import Final
 
@@ -17,3 +18,13 @@ PLATFORMS: Final[list[Platform]] = [
 ]
 ATTRIBUTION: Final = "Data provided by Froeling Connect"
 CONF_SEND_CHANGES: Final = "send_changes"
+
+# Polling: the Fröling cloud rate-limits aggressively and values change slowly.
+UPDATE_INTERVAL: Final = timedelta(seconds=60)
+# Timeout for fetching a single component (one HTTP request).
+REQUEST_TIMEOUT: Final = 20
+# Delay between component requests to stay below the cloud's rate limit.
+REQUEST_DELAY: Final = 0.5
+# Number of consecutive failed refreshes tolerated before entities
+# are marked unavailable. A single hiccup keeps the last known values.
+MAX_CONSECUTIVE_FAILURES: Final = 3

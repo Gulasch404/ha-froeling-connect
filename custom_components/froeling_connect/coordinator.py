@@ -4,22 +4,29 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import timedelta
 import logging
 
+from aiohttp import ClientError
 from froeling import Component, Facility, Froeling, Parameter
-from froeling.exceptions import AuthenticationError, NetworkError
+from froeling.exceptions import AuthenticationError, NetworkError, ParsingError
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_LANGUAGE, CONF_PASSWORD, CONF_TOKEN, CONF_USERNAME
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .const import DOMAIN, LOGGER
+from .const import (
+    DOMAIN,
+    LOGGER,
+    MAX_CONSECUTIVE_FAILURES,
+    REQUEST_DELAY,
+    REQUEST_TIMEOUT,
+    UPDATE_INTERVAL,
+)
 
 type FroelingConnectConfigEntry = ConfigEntry[FroelingConnectDataUpdateCoordinator]
 
@@ -45,13 +52,13 @@ class FroelingConnectDataUpdateCoordinator(
             hass,
             LOGGER,
             name=name,
-            update_interval=timedelta(seconds=60),
+            update_interval=UPDATE_INTERVAL,
         )
 
-        self.update_interval = timedelta(seconds=30)
         self.components: dict[int, dict[str, Component]] = {}
         self.data = FroelingConnectCoordinatorData({})
         self.component_device_info: dict[tuple[int, str], DeviceInfo] = {}
+        self._consecutive_failures = 0
 
     async def async_setup(self) -> None:
         """Set up the coordinator."""
@@ -59,7 +66,8 @@ class FroelingConnectDataUpdateCoordinator(
             username=self.config_entry.data[CONF_USERNAME],
             password=self.config_entry.data[CONF_PASSWORD],
             token=self.config_entry.data[CONF_TOKEN],
-            auto_reauth=False,
+            auto_reauth=True,
+            token_callback=self._store_token,
             language=self.config_entry.data[CONF_LANGUAGE],
             logger=LOGGER,
             clientsession=async_create_clientsession(self.hass),
@@ -79,29 +87,59 @@ class FroelingConnectDataUpdateCoordinator(
                 self.components[facility.facility_id] = component_dict
         except AuthenticationError as e:
             raise ConfigEntryAuthFailed from e
+        except (NetworkError, ClientError, ParsingError, TimeoutError) as e:
+            raise ConfigEntryNotReady(repr(e)) from e
 
         await self.async_config_entry_first_refresh()
         self._check_unregistered_parameters()
 
+    def _store_token(self, token: str) -> None:
+        """Persist a renewed token so the next start does not need to log in."""
+        LOGGER.debug("Token renewed, storing it in the config entry")
+        self.hass.config_entries.async_update_entry(
+            self.config_entry, data={**self.config_entry.data, CONF_TOKEN: token}
+        )
+
     async def _async_update_data(self) -> FroelingConnectCoordinatorData:
         """Fetch data from Froeling API."""
         try:
-            async with asyncio.timeout(10):
-                parameters_out = {}
-                for fid, components in self.components.items():
-                    for component in components.values():
-                        parameters = await component.update()
-                        LOGGER.debug("Pulling %s", component.display_name)
-                        await asyncio.sleep(0.5)  # Ratelimit
-                        for parameter in parameters.values():
-                            parameters_out[
-                                (fid, component.component_id, parameter.id)
-                            ] = parameter
-            return FroelingConnectCoordinatorData(parameters=parameters_out)
+            parameters_out = await self._fetch_all_components()
         except AuthenticationError as e:
             raise ConfigEntryAuthFailed from e
-        except NetworkError as e:
-            raise UpdateFailed(repr(e)) from e
+        except (NetworkError, ClientError, ParsingError, TimeoutError) as e:
+            return self._handle_fetch_error(e)
+
+        self._consecutive_failures = 0
+        return FroelingConnectCoordinatorData(parameters=parameters_out)
+
+    async def _fetch_all_components(self) -> dict[tuple[int, str, str], Parameter]:
+        """Fetch every component sequentially, one timeout per request."""
+        parameters_out: dict[tuple[int, str, str], Parameter] = {}
+        for fid, components in self.components.items():
+            for component in components.values():
+                LOGGER.debug("Pulling %s", component.display_name)
+                async with asyncio.timeout(REQUEST_TIMEOUT):
+                    parameters = await component.update()
+                for parameter in parameters.values():
+                    parameters_out[(fid, component.component_id, parameter.id)] = (
+                        parameter
+                    )
+                await asyncio.sleep(REQUEST_DELAY)  # Ratelimit
+        return parameters_out
+
+    def _handle_fetch_error(self, err: Exception) -> FroelingConnectCoordinatorData:
+        """Keep the last known values for a few failures before going unavailable."""
+        self._consecutive_failures += 1
+        have_data = bool(self.data and self.data.parameters)
+        if have_data and self._consecutive_failures < MAX_CONSECUTIVE_FAILURES:
+            LOGGER.warning(
+                "Fetching Fröling data failed (%d/%d), keeping last known values: %r",
+                self._consecutive_failures,
+                MAX_CONSECUTIVE_FAILURES,
+                err,
+            )
+            return self.data
+        raise UpdateFailed(repr(err)) from err
 
     def _register_facility_device_info(self, facility: Facility) -> None:
         device_registry = dr.async_get(self.hass)
